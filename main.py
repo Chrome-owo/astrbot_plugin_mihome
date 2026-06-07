@@ -31,6 +31,7 @@ from .device_profiles import (
     CATEGORY_SWITCH,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_LIGHT,
     get_device_prop_map,
     get_device_val_map,
     get_device_display_map,
@@ -63,6 +64,7 @@ READONLY_ALLOWED_CATEGORIES = {
     CATEGORY_SWITCH,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_LIGHT,
 }
 
 

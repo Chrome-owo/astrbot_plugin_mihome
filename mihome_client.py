@@ -2,7 +2,9 @@
 import re
 import os
 import sys
+import json
 import asyncio
+import requests as _requests
 from datetime import datetime
 from typing import Dict, Callable, Awaitable, Union, Any, Optional, List
 
@@ -93,7 +95,107 @@ class MiHomeClient:
         if getattr(self.api, "device_list", None) is None:
             logger.debug("[MiHome] 底层内存缓存为空，触发静默自愈拉取...")
             self.api.get_devices_list()
-        return mijiaDevice(self.api, did=did, sleep_time=1.0)
+        device = mijiaDevice(self.api, did=did, sleep_time=1.0)
+        if not device.prop_list:
+            logger.info(f"[MiHome] 设备 {device.model} 的属性列表为空，尝试从 miot-spec.org API 获取...")
+            self._patch_device_props(device)
+        return device
+
+    def _patch_device_props(self, device):
+        """当 home.miot-spec.com 网站无法返回规格时，从 miot-spec.org API 获取并补丁 prop_list / action_list"""
+        try:
+            from mijiaAPI.devices import DevProp, DevAction
+        except ImportError:
+            logger.warning("[MiHome] 无法导入 mijiaAPI.devices.DevProp，跳过补丁")
+            return
+        try:
+            resp = _requests.get(
+                f"https://miot-spec.org/miot-spec-v2/instances?status=released&model={device.model}",
+                timeout=10,
+            )
+            instances = resp.json().get("instances", [])
+            if not instances:
+                logger.warning(f"[MiHome] miot-spec.org 未找到 {device.model} 的实例")
+                return
+            type_urn = instances[0].get("type", "")
+            if not type_urn:
+                return
+            spec_resp = _requests.get(
+                f"https://miot-spec.org/miot-spec-v2/instance?type={type_urn}",
+                timeout=10,
+            )
+            spec = spec_resp.json()
+
+            prop_count = 0
+            for svc in spec.get("services", []):
+                siid = svc.get("iid")
+                for p in svc.get("properties", []):
+                    piid = p.get("iid")
+                    fmt = p.get("format", "")
+                    if fmt.startswith("int"):
+                        ptype = "int"
+                    elif fmt.startswith("uint"):
+                        ptype = "uint"
+                    else:
+                        ptype = fmt
+                    if ptype not in ("bool", "int", "uint", "float", "string"):
+                        continue
+                    access = p.get("access", [])
+                    rw = ("r" if "read" in access else "") + ("w" if "write" in access else "")
+                    if not rw:
+                        continue
+                    name = p.get("description", "").lower().replace(" ", "-")
+                    if not name:
+                        continue
+                    prop_dict = {
+                        "name": name,
+                        "description": p.get("description", ""),
+                        "type": ptype,
+                        "rw": rw,
+                        "unit": p.get("unit"),
+                        "range": p.get("value-range"),
+                        "value-list": p.get("value-list"),
+                        "method": {"siid": int(siid), "piid": int(piid)},
+                    }
+                    try:
+                        prop_obj = DevProp(prop_dict)
+                    except Exception:
+                        continue
+                    device.prop_list[name] = prop_obj
+                    if "-" in name:
+                        device.prop_list[name.replace("-", "_")] = prop_obj
+                    prop_count += 1
+
+                for a in svc.get("actions", []):
+                    aiid = a.get("iid")
+                    act_name = a.get("description", "").lower().replace(" ", "-")
+                    if not act_name:
+                        continue
+                    act_dict = {
+                        "name": act_name,
+                        "description": a.get("description", ""),
+                        "method": {"siid": int(siid), "aiid": int(aiid)},
+                    }
+                    try:
+                        device.action_list[act_name] = DevAction(act_dict)
+                    except Exception:
+                        pass
+
+            logger.info(f"[MiHome] 已从 miot-spec.org 补丁 {device.model}: {prop_count} 个属性, {len(device.action_list)} 个动作")
+        except Exception as e:
+            logger.warning(f"[MiHome] miot-spec.org 补丁失败: {e}")
+
+    POWER_PROP_CANDIDATES = ("on", "switch-status", "switch", "power", "switch_status")
+
+    def _resolve_power_prop(self, device) -> str:
+        for name in self.POWER_PROP_CANDIDATES:
+            if name in device.prop_list:
+                return name
+        for name, prop in device.prop_list.items():
+            if prop.type == "bool" and "w" in prop.rw and "_" not in name:
+                logger.debug(f"[MiHome] 回退使用布尔属性作为开关: {name}")
+                return name
+        return "on"
 
     def _normalize_scene_item(self, item: Dict[str, Any]) -> Dict[str, Any]:
         scene_id = str(
@@ -670,20 +772,56 @@ class MiHomeClient:
         except Exception as e:
             return {"__error__": f"接口异常:{type(e).__name__}"}
 
+    def _miot_prop_set(self, did: str, siid: int, piid: int, value: Any) -> dict:
+        """直接调用 MIoT prop/set API，绕过 mijiaDevice.set 的响应解析问题"""
+        from mijiaAPI.miutils import gen_nonce, get_signed_nonce, generate_enc_params
+        uri = "/miotspec/prop/set"
+        data = {"params": [{"did": did, "siid": siid, "piid": piid, "value": value}]}
+        url = self.api.api_base_url + uri
+        params = {"data": json.dumps(data, separators=(',', ':'))}
+        nonce = gen_nonce()
+        signed_nonce = get_signed_nonce(self.api.auth_data["ssecurity"], nonce)
+        enc_params = generate_enc_params(uri, "POST", signed_nonce, nonce, params, self.api.auth_data["ssecurity"])
+        resp = self.api.session.post(url, data=enc_params)
+        try:
+            return resp.json()
+        except Exception:
+            from mijiaAPI.miutils import decrypt
+            dec = decrypt(self.api.auth_data["ssecurity"], nonce, resp.text)
+            return json.loads(dec)
+
     async def control_power(self, did: str, is_on: bool, device_name: str = "") -> None:
         self._check_idle()
         self._check_api()
         try:
             async with self._api_lock:
                 logger.info(f"[MiHome] 执行开关控制: {device_name} ({did}) -> {'开' if is_on else '关'}")
-                device = await asyncio.wait_for(
-                    asyncio.to_thread(self._prepare_device_sync, did),
-                    timeout=15.0,
-                )
-                await asyncio.wait_for(
-                    asyncio.to_thread(device.set, "on", is_on),
-                    timeout=15.0,
-                )
+                # 尝试通过 device.set 设置属性
+                try:
+                    device = await asyncio.wait_for(
+                        asyncio.to_thread(self._prepare_device_sync, did),
+                        timeout=15.0,
+                    )
+                    power_prop = self._resolve_power_prop(device)
+                    logger.info(f"[MiHome] 使用属性 [{power_prop}], prop_list keys: {list(device.prop_list.keys())[:10]}")
+                    if power_prop in device.prop_list:
+                        prop = device.prop_list[power_prop]
+                        logger.info(f"[MiHome] 属性详情: siid={prop.method.get('siid')}, piid={prop.method.get('piid')}, type={prop.type}")
+                    await asyncio.wait_for(
+                        asyncio.to_thread(device.set, power_prop, is_on),
+                        timeout=15.0,
+                    )
+                except Exception as inner_e:
+                    logger.warning(f"[MiHome] device.set 失败 ({type(inner_e).__name__}: {inner_e})，尝试直接 API 调用")
+                    # 回退：直接用已知的 siid/piid 调用 API
+                    result = await asyncio.wait_for(
+                        asyncio.to_thread(self._miot_prop_set, did, 2, 1, is_on),
+                        timeout=15.0,
+                    )
+                    logger.info(f"[MiHome] 直接 API 响应: {result}")
+                    code = result.get("code", -1) if isinstance(result, dict) else -1
+                    if code not in (0, 1):
+                        raise MiHomeControlError(f"API 返回错误码: {code}")
             self.data_manager.update_state(last_control_error="", last_control_device=device_name or did)
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
@@ -767,6 +905,10 @@ class MiHomeClient:
         elif isinstance(e, RequestException):
             self.data_manager.update_state(last_control_error=f"网络异常: {type(e).__name__}", last_control_device=device_name)
             raise MiHomeClientError(f"网络请求失败: {type(e).__name__}") from e
+        elif isinstance(e, ValueError):
+            logger.warning(f"[MiHome] 属性/值校验失败: {device_name} -> {e}")
+            self.data_manager.update_state(last_control_error=f"参数错误: {e}", last_control_device=device_name)
+            raise MiHomeControlError(f"参数错误: {e}") from e
         else:
             logger.error(f"[MiHome] 控制异常: type={type(e).__name__}, detail={e}")
             self.data_manager.update_state(last_control_error=f"内部错误: {e}", last_control_device=device_name)
