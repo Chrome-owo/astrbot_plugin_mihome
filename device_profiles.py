@@ -18,6 +18,7 @@ CATEGORY_ROUTER = "路由器类别"
 CATEGORY_SWITCH = "开关类别"
 CATEGORY_DOOR_SENSOR = "门磁传感器类别"
 CATEGORY_GAS_SENSOR = "燃气传感器类别"
+CATEGORY_LIGHT = "灯类别"
 
 VALID_CATEGORIES = {
     CATEGORY_NONE,
@@ -34,6 +35,7 @@ VALID_CATEGORIES = {
     CATEGORY_SWITCH,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_LIGHT,
 }
 
 # ==========================================
@@ -72,7 +74,8 @@ GLOBAL_DISPLAY_MAP = {
     "status": "当前状态",
     "left_time": "剩余时间",
     "physical_controls_locked": "童锁状态",
-    "brightness": "屏幕亮度",
+    "brightness": "亮度",
+    "color_temperature": "色温",
     "alarm": "提示音状态",
     "target_time": "设定的目标时间",
     "heat_level": "当前火力",
@@ -787,6 +790,31 @@ CATEGORY_PROFILES = {
         "help_hints": {
             "消音": "下发1启动远程消音（仅报警时有效）",
             "自检": "下发1触发一次APP远程自检",
+        },
+    },
+
+    CATEGORY_LIGHT: {
+        "prop_map": {
+            "亮度": "brightness",
+            "色温": "color_temperature",
+        },
+        "value_map": {},
+        "display_map": {
+            "brightness": "亮度",
+            "color_temperature": "色温",
+        },
+        "detail_writable": ["on", "brightness", "color_temperature"],
+        "detail_readable": ["brightness", "color_temperature"],
+        "detail_actions": [],
+        "action_map": {},
+        "help_examples": {
+            "亮度": ["50", "80", "100"],
+            "色温": ["4000", "5000"],
+        },
+        "action_examples": [],
+        "help_hints": {
+            "亮度": "范围 1~100",
+            "色温": "范围 2600~5000K，数值越小越暖",
         },
     },
 
@@ -1831,6 +1859,36 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "重启",
         ],
         "help_hints": {},
+    },
+
+    # ---- 灯具 ----
+
+    "yeelink.light.lamp22": {
+        "category": CATEGORY_LIGHT,
+        "hidden_props": [],
+        "prop_map": {
+            "亮度": "brightness",
+            "色温": "color_temperature",
+        },
+        "value_map": {},
+        "display_map": {
+            "brightness": "亮度",
+            "color_temperature": "色温",
+        },
+        "value_display_map": {},
+        "detail_writable": ["on", "brightness", "color_temperature"],
+        "detail_readable": ["brightness", "color_temperature"],
+        "action_map": {},
+        "detail_actions": [],
+        "help_examples": {
+            "亮度": ["30", "50", "80", "100"],
+            "色温": ["2700", "4000", "5000"],
+        },
+        "action_examples": [],
+        "help_hints": {
+            "亮度": "范围 1~100",
+            "色温": "范围 2600~5000K，数值越小越暖黄，越大越冷白",
+        },
     },
 }
 
